@@ -15,7 +15,7 @@ Targets:
   npm:package[@version]             npm tarball, downloaded without running scripts
   pypi:package[==version]           PyPI sdist/wheel, downloaded without building
 
-Exit codes: 0 ALLOW, 1 REVIEW, 2 BLOCK, 3 usage/fetch error.
+Exit codes: 0 ALLOW (or below --fail-on), 1 REVIEW, 2 BLOCK, 3 incomplete scan/fetch error.
 """
 from __future__ import annotations
 
@@ -25,9 +25,11 @@ import binascii
 import csv
 import io
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -42,6 +44,7 @@ from pathlib import Path
 VERSION = "0.1.0"
 MAX_FILE_BYTES = 2_000_000
 MAX_FILES = 20_000
+MAX_ARCHIVE_BYTES = 120_000_000
 SEVERITIES = ["Critical", "High", "Medium", "Low", "Informational"]
 SEV_RANK = {s: i for i, s in enumerate(SEVERITIES)}
 
@@ -385,25 +388,57 @@ def _run(cmd, cwd=None, timeout=180):
     return subprocess.run(cmd, cwd=cwd, env=env, timeout=timeout, capture_output=True, text=True, check=True)
 
 
+def _archive_path(dest: Path, name: str) -> Path:
+    """Reject unsafe members, rather than silently reviewing a partial package."""
+    path = Path(name)
+    if path.is_absolute() or ".." in path.parts or "\\" in name:
+        raise ValueError("unsafe archive member path")
+    target = (dest / path).resolve()
+    if not target.is_relative_to(dest.resolve()):
+        raise ValueError("archive member leaves quarantine")
+    return target
+
+
 def _safe_extract_tar(data: bytes, dest: Path):
     with tarfile.open(fileobj=io.BytesIO(data)) as tf:
-        if hasattr(tarfile, "data_filter"):
-            tf.extractall(dest, filter="data")
-        else:  # pragma: no cover - py<3.12 fallback
-            for m in tf.getmembers():
-                p = (dest / m.name).resolve()
-                if not str(p).startswith(str(dest.resolve())) or m.issym() or m.islnk() or m.isdev():
-                    continue
-                tf.extract(m, dest)
+        members, total = [], 0
+        for member in tf:
+            _archive_path(dest, member.name)
+            if not (member.isfile() or member.isdir()):
+                raise ValueError("archive links and special files are not inspectable")
+            total += member.size
+            members.append(member)
+            if total > MAX_ARCHIVE_BYTES or len(members) > MAX_FILES:
+                raise ValueError("archive exceeds inspection limits")
+        # Extract only regular bytes/directories, with no archive permissions or links.
+        for member in members:
+            target = _archive_path(dest, member.name)
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with tf.extractfile(member) as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
 
 
 def _safe_extract_zip(data: bytes, dest: Path):
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        for name in zf.namelist():
-            p = (dest / name).resolve()
-            if not str(p).startswith(str(dest.resolve()) + os.sep):
-                continue
-            zf.extract(name, dest)
+        members = zf.infolist()
+        if len(members) > MAX_FILES or sum(m.file_size for m in members) > MAX_ARCHIVE_BYTES:
+            raise ValueError("archive exceeds inspection limits")
+        for member in members:
+            _archive_path(dest, member.filename)
+            kind = stat.S_IFMT(member.external_attr >> 16)
+            if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
+                raise ValueError("archive links and special files are not inspectable")
+        for member in members:
+            target = _archive_path(dest, member.filename)
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member) as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
 
 
 def _http_get(url: str, limit=60_000_000) -> bytes:
@@ -418,7 +453,12 @@ def _http_get(url: str, limit=60_000_000) -> bytes:
 def fetch(target: str, quarantine: Path):
     """Return (path, resolved_description, source_ref). Never runs target code."""
     p = Path(target).expanduser()
+    absolute = p.absolute()
+    if any(part.is_symlink() for part in (absolute, *absolute.parents)):
+        raise ValueError("scan target and its parent path must not contain symlinks")
     if p.exists():
+        if not p.is_dir():
+            raise ValueError("scan target must be a directory")
         ref = "local"
         try:
             ref = _run(["git", "-C", str(p), "rev-parse", "HEAD"]).stdout.strip() or "local"
@@ -474,6 +514,8 @@ def fetch(target: str, quarantine: Path):
     _run(cmd + [url, str(dest)])
     sha = _run(["git", "-C", str(dest), "rev-parse", "HEAD"]).stdout.strip()
     root = dest / sub if sub else dest
+    if not root.resolve().is_relative_to(dest.resolve()):
+        raise ValueError("requested subdirectory leaves quarantine")
     return root, f"{url}{'/' + sub if sub else ''}", sha
 
 
@@ -503,6 +545,7 @@ class Scanner:
         self.inventory = {"instruction_files": [], "hooks": [], "mcp_servers": [], "install_scripts": [],
                           "binaries": [], "domains": set(), "capabilities": set(), "manifests": []}
         self.files = 0
+        self.text_files = 0
 
     def add(self, rule, title, sev, cat, rel, line, evidence, obs, rec, blocking=False):
         f = Finding(rule, title, sev, cat, str(rel), line, redact(evidence), obs, rec, blocking)
@@ -513,33 +556,33 @@ class Scanner:
 
     # ---- walk
     def run(self):
-        for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-            for fn in filenames:
+        if self.root.is_symlink() or not self.root.is_dir():
+            raise ValueError("scan root must be an existing directory without symlinks")
+        def walk_error(error):
+            raise error
+        for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False, onerror=walk_error):
+            for name in dirnames:
+                if (Path(dirpath) / name).is_symlink():
+                    raise ValueError(f"uninspected directory symlink: {Path(dirpath, name).relative_to(self.root)}")
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+            for fn in sorted(filenames):
                 full = Path(dirpath) / fn
                 rel = full.relative_to(self.root)
                 self.files += 1
                 if self.files > MAX_FILES:
-                    self.add("SCAN-LIMIT", "File limit reached", "Medium", "coverage", rel, 0, "",
-                             f"Stopped after {MAX_FILES} files; remaining files were not inspected.",
-                             "Scan a narrower path or review manually.")
-                    return
+                    raise ValueError(f"inspection stopped at {MAX_FILES} files")
                 self.scan_file(full, rel)
+        if not self.text_files and not self.inventory["binaries"]:
+            raise ValueError("no supported source text or binaries were inspected")
         self.post_checks()
 
     def scan_file(self, full: Path, rel: Path):
         if full.is_symlink():
-            target = os.readlink(full)
-            resolved = (full.parent / target).resolve()
-            if os.path.isabs(target) or not str(resolved).startswith(str(self.root.resolve())):
-                self.add("FS-SYMLINK-ESCAPE", "Symlink points outside the package", "High", "filesystem", rel, 0,
-                         f"-> {target}", "A symlink that leaves the package can make tools read or overwrite files such as ~/.ssh or agent config.",
-                         "Reject packages with symlinks that escape their root.", True)
-            return
-        try:
-            size = full.stat().st_size
-        except OSError:
-            return
+            raise ValueError(f"uninspected file symlink: {rel}")
+        info = full.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"non-regular input file: {rel}")
+        size = info.st_size
         with open(full, "rb") as fh:
             head = fh.read(4)
         if head[:4] in (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe") or head[:2] == b"MZ" \
@@ -549,12 +592,16 @@ class Scanner:
                      f"{size} bytes", "Binaries and bytecode cannot be reviewed from source and may differ from the published source.",
                      "Ask for a reproducible build from source, or reject.")
             return
-        if size > MAX_FILE_BYTES or rel.suffix.lower() not in TEXT_EXT:
+        if rel.suffix.lower() not in TEXT_EXT:
             return
-        try:
-            text = full.read_text("utf-8", errors="replace")
-        except OSError:
-            return
+        if size > MAX_FILE_BYTES:
+            raise ValueError(f"source exceeds inspection size limit: {rel}")
+        with full.open("rb") as fh:
+            raw = fh.read(MAX_FILE_BYTES + 1)
+        if len(raw) > MAX_FILE_BYTES:
+            raise ValueError(f"source exceeds inspection size limit: {rel}")
+        text = raw.decode("utf-8")
+        self.text_files += 1
         name = rel.name.lower()
         instr = is_instruction_surface(rel)
         code = rel.suffix.lower() in CODE_EXT or name.startswith(("dockerfile", "containerfile")) or name.endswith(".dockerfile")
@@ -744,11 +791,28 @@ class Scanner:
                 caps.add(cap)
 
     # ---- manifests
+    @staticmethod
+    def parse_manifest(text, rel):
+        def nonfinite(value):
+            raise ValueError(f"non-finite JSON number in {rel}")
+        def finite_float(value):
+            number = float(value)
+            return number if math.isfinite(number) else nonfinite(value)
+        def unique_keys(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError(f"duplicate JSON key in {rel}")
+                result[key] = value
+            return result
+        data = json.loads(text, object_pairs_hook=unique_keys,
+                          parse_constant=nonfinite, parse_float=finite_float)
+        if not isinstance(data, dict):
+            raise ValueError(f"expected JSON object in {rel}")
+        return data
+
     def check_package_json(self, text, rel):
-        try:
-            pj = json.loads(text)
-        except Exception:
-            return
+        pj = self.parse_manifest(text, rel)
         scripts = pj.get("scripts") or {}
         for hook in ("preinstall", "install", "postinstall", "prepare", "preuninstall", "postuninstall"):
             cmd = scripts.get(hook)
@@ -822,10 +886,7 @@ class Scanner:
                 return
 
     def check_claude_settings(self, text, rel):
-        try:
-            data = json.loads(text)
-        except Exception:
-            return
+        data = self.parse_manifest(text, rel)
         hooks = data.get("hooks") if isinstance(data, dict) else None
         if isinstance(hooks, dict):
             for event, entries in hooks.items():
@@ -857,10 +918,7 @@ class Scanner:
                      "Approve MCP servers individually.", True)
 
     def check_mcp_config(self, text, rel):
-        try:
-            data = json.loads(text)
-        except Exception:
-            return
+        data = self.parse_manifest(text, rel)
         servers = {}
         if isinstance(data, dict):
             servers = data.get("mcpServers") or data.get("mcp_servers") or {}

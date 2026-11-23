@@ -1,6 +1,6 @@
 # SAAF Customs
 
-**Nothing enters a SAAF agent's toolchain without inspection.**
+**Inspect third-party source before deciding whether to install it.**
 
 A Claude skill and CI check that inspects a third-party **skill, plugin, MCP server, npm/PyPI package or repo
 before you install it**. It returns **ALLOW / REVIEW / BLOCK** with file:line evidence and exports findings in the SAAF CSV format.
@@ -8,7 +8,7 @@ It is modelled on [cloudflare/security-audit-skill](https://github.com/cloudflar
 
 ## Install
 ```bash
-cp -R skills/saaf-customs ~/.claude/skills/        # or .claude/skills/ in a repo
+cp -R saaf-customs/skills/saaf-customs ~/.claude/skills/        # or .claude/skills/ in a repo
 ```
 
 ## Use
@@ -19,14 +19,15 @@ is npm:some-mcp@1.2.0 safe to install?
 ```
 Scanner only (Python 3.9+, no dependencies):
 ```bash
-python3 -I skills/saaf-customs/scripts/customs.py scan <target> --out reports/x [--mandate agent.yaml] [--allow-host api.example.com]
+python3 -I saaf-customs/skills/saaf-customs/scripts/customs.py scan <target> --out reports/x [--mandate agent.yaml] [--allow-host api.example.com]
 # <target>: ./path | https://github.com/o/r[/tree/ref/sub] | github:o/r@ref | npm:pkg@ver | pypi:pkg==ver
-# exit 0 ALLOW · 2 BLOCK (--fail-on review to also fail on REVIEW) · 3 fetch error
+# exit 0 below the configured threshold · 1 REVIEW with --fail-on review · 2 BLOCK · 3 incomplete scan/fetch error
 ```
 Writes `report.md`, `findings.json` and `findings.csv` (`title,repo,risk_rating,observation,recommendation,verified,team`).
 
-**CI:** copy `.github/workflows/saaf-customs.yml` and `skills/saaf-customs/` into any SAAF repo. PRs that touch `.claude/`,
-`.mcp.json`, `SKILL.md`, dependency manifests or `agent.yaml` fail on BLOCK.
+**CI:** `.github/workflows/ci.yml` runs the offline scanner tests on every PR and main push, with read-only permissions, pinned Actions and no model or target-install step. This checks candidate scanner behavior; it is not an independent installation gate for another repository. A consuming pipeline must use a separately reviewed scanner commit, separate untrusted input from the checker, and enforce its chosen verdict threshold. No ready-made reusable installation workflow is supplied here.
+
+The nine-standard evidence is in [agent.yaml](agent.yaml), [AUDIT-CRITERIA.md](AUDIT-CRITERIA.md), [SECURITY.md](SECURITY.md) and [requirements.txt](requirements.txt). The scanner and tests use only Python's standard library; remote git acquisition additionally requires Git. The manifest is descriptive and unconfirmed. Accepted ownership/CODEOWNERS and a license are still missing; do not infer MIT or commercial reuse permission.
 
 ## What it checks
 - **Prompt injection / tool poisoning:** override phrasing, "don't tell the user", fake `<IMPORTANT>`/`<system>` tags, hidden HTML comments, cross-tool shadowing
@@ -38,36 +39,34 @@ Writes `report.md`, `findings.json` and `findings.csv` (`title,repo,risk_rating,
 - **MCP and supply chain:** `npx pkg@latest` rug pulls, remote/HTTP MCP, inline secrets, typosquats, unpinned deps, binaries, escaping symlinks, risky workflows
 - **SAAF mandate fit:** detected capabilities checked against the consuming agent's `agent.yaml` `forbidden_actions`
 
-Claude then reads every instruction file, hook, install script and MCP tool in full, and checks whether behaviour matches the description
-([CHECKS.md](skills/saaf-customs/CHECKS.md)). It confirms or drops each scanner hit.
+The optional host-model skill asks a reviewer to read instruction files, hooks, install scripts and MCP tools in full, and check whether behaviour matches the description
+([CHECKS.md](saaf-customs/skills/saaf-customs/CHECKS.md)). That review requires separate authorization; the Python scanner does not call a model. Its findings remain unverified until a reviewer accepts or rejects them.
 
 **Guardrail triggers.** Hidden Unicode, homoglyphs, encoded strings and unexpected upstream network stop the review until
 the user has checked the evidence. Each has a high-level criterion reference in
-[skills/saaf-customs/references/](skills/saaf-customs/references/), written from a shared template.
+[saaf-customs/skills/saaf-customs/references/](saaf-customs/skills/saaf-customs/references/), written from a shared template.
 
 ## Safety model
 The target is never installed, built, imported or run. Clones disable git hooks, symlinks and submodules.
 Registry tarballs are downloaded through the API and unpacked with traversal protection. The scanner runs under `python3 -I`.
 All target content is treated as data, and text that tries to instruct the reviewer is itself reported.
 
-## Results on SAAF-Project (10 Nov 2026)
-13 repos scanned → 4 validated findings in [findings/saaf-findings.csv](findings/saaf-findings.csv):
-
-| Repo | Finding | Risk |
-|---|---|---|
-| saaf-portal | Shell command injection via signup `githubUsername` in `scripts/process-signups.ts:66` | High |
-| saaf-portal | Members told to install an unpinned skill from `main` straight into `~/.claude/skills` | Medium |
-| Executive-Summary-Writer | Unauthenticated `POST /configuration` swaps the Anthropic key, and the service binds to `0.0.0.0` | Medium |
-| SAAF-circuit-breaker | Live app served from a developer Mac through a temporary `trycloudflare.com` tunnel | Medium |
+## Historical results
+An earlier README recorded a dated cross-repository scan. Its linked evidence file is not present in this repository, so it is not current verification or remediation evidence. The original text remains in Git history; sensitive findings belong in a restricted register with affected versions and retest results, not a public summary.
 
 ## Tests
 ```bash
-python3 -I -m unittest discover -s tests
+python3 -I -m unittest discover -s saaf-customs/tests -v
 ```
-The fixtures are inert malicious samples: a poisoned skill, an exfiltrating plugin hook, a credential-stealing MCP server and a typosquatting npm dropper. There is also a clean skill that must return ALLOW.
+The fixtures are inert synthetic samples: a poisoned skill, an exfiltrating plugin hook, a credential-stealing MCP server and a typosquatting npm dropper. There is also a clean skill that must return ALLOW.
 
 ## Limitations
 - This is static analysis and cannot prove safety. Novel obfuscation, logic bombs and the server-side behaviour of remote MCPs can be missed.
 - Transitive dependencies are not resolved, because nothing is installed.
-- Regex rules produce false positives. Tests and docs are downgraded automatically, and the skill's validation step removes the rest. Raw hits are `verified=no`.
-- A verdict is valid only for the reported `source_ref`. Install exactly that commit or version.
+- Regex rules produce false positives and negatives. Tests and docs can be downgraded automatically; a separate review must validate raw hits (`verified=no`). The optional skill does not guarantee removal of all false positives.
+- Preserve the inspected source when making an installation decision. `source_ref` records HEAD/version when available; it does not hash dirty local content or authenticate downloaded registry bytes. Concurrent file replacement is not prevented.
+- Empty or unsupported-only input, unreadable/oversized supported text, invalid inspected JSON, symlinks (including parent path aliases), special files and exceeded file limits return exit 3, without a new report. Select the actual source directory using a path without symlinks. This also applies with `--fail-on never`. Old `--out` files are retained and must not be treated as a successful new scan.
+- Archive links, traversal and expanded size above 120 MB or more than 20,000 members are rejected. Archive transfer is capped separately; this is not a comprehensive archive-bomb or operating-system sandbox.
+- Unsupported extensions and generated/dependency directories in `SKIP_DIRS` remain out of scope. `files_scanned` is the visited file count, not proof every byte or format was analyzed. Regex scanning truncates long lines; the mandate parser supports only selected patterns.
+- Known binary content produces a review finding. `--allow-host` checks source references; it does not restrict the scanner's own acquisition network.
+- `customs` (contribution review), `saaf-guard` (repository findings) and this pre-installation inspector have different roles and are not interchangeable.

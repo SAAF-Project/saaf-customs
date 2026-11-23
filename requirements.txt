@@ -1,0 +1,4 @@
+# Runtime and offline tests use Python 3.9+ standard library only.
+# No pip packages, model SDKs or external test services are required.
+# Remote git target acquisition additionally needs the git executable.
+# The optional host-model review is outside this deterministic CLI/runtime.

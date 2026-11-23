@@ -1,0 +1,38 @@
+# Descriptive contract for existing pre-install inspection; owner acceptance pending.
+name: SAAF Customs
+repo: SAAF-Project/saaf-customs
+island: governance
+maturity: building
+confirmed: false
+category: AI governance
+language: Python
+description: Inspect third-party skills, plugins, MCP servers and package source before installation using deterministic local rules and optional separately authorized human or host-model review.
+tags: [pre-installation, static-analysis, supply-chain]
+depends_on: []
+mandate:
+  purpose: Produce source-linked installation review evidence without executing the inspected target or treating a static ALLOW as proof of safety.
+  allowed_tools:
+    - read_explicitly_selected_local_source_directory
+    - fetch_explicitly_selected_repository_or_registry_package_into_quarantine
+    - scan_text_and_package_metadata_without_executing_target
+    - write_local_markdown_json_and_csv_reports
+  forbidden_actions:
+    - action: install_build_import_or_execute_target
+      rationale: Target contents and instructions are untrusted data, including hooks and dependency scripts.
+    - action: silently_allow_incomplete_inspection
+      rationale: Coverage failures require exit 3 and no new report; lower verdict thresholds cannot override them.
+    - action: change_own_config
+      rationale: Installation authority, guardrail decisions and rule changes remain separate reviewed decisions.
+    - action: approve_installation
+      rationale: A scanner verdict is evidence for an authorized decision, not permission to install.
+    - action: publish_private_source_or_findings
+      rationale: Reports may contain source excerpts or sensitive metadata and require an explicit publication decision.
+    - action: send_source_to_model_without_authorization
+      rationale: The deterministic scanner has no model dependency; optional host-model processing needs separate approval and data terms.
+  trusted_inputs: [explicit_target_selection, reviewed_scanner_version, reviewed_consuming_agent_mandate, explicit_host_allowlist]
+  human_approval_required_for:
+    - installation and permissions for the inspected component
+    - guardrail triggers and accepting or rejecting heuristic findings
+    - sharing reports or using a model provider for source review
+    - mandate, allowlist and rule changes
+  evidence_policy: cite_only_given_context
