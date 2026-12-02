@@ -81,6 +81,12 @@ An earlier README recorded a dated cross-repository scan. Its linked evidence fi
 ```bash
 python3 -I -m unittest discover -s saaf-customs/tests -v
 ```
+CI discovers the same `saaf-customs/tests` suite on Python 3.9 and 3.12.
+The `saaf-customs-test-evidence-python-<version>` archive has `test-results.xml`
+and `provenance.json` for that run. Compare the receipt's tested `revision`
+and `workflow_run` with the selected checkout and GitHub run. The receipt
+contains the XML checksum. Outcomes apply to the offline synthetic fixtures.
+
 The fixtures are inert synthetic samples: a poisoned skill, an exfiltrating plugin hook, a credential-stealing MCP server and a typosquatting npm dropper. There is also a clean skill that must return ALLOW.
 
 ## Limitations

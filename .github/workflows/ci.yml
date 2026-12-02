@@ -23,5 +23,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - name: Run standard-library fixtures and failure regressions
-        run: python -I -m unittest discover -s saaf-customs/tests -v
+      - name: Run and archive offline tests
+        uses: SAAF-Project/data-not-instructions/.github/actions/unittest-evidence@19490ba3346020211d841d86f000260a47dba576
+        with:
+          python-version: ${{ matrix.python }}
+          artifact-prefix: saaf-customs-test-evidence
+          test-directory: saaf-customs/tests
