@@ -2,9 +2,32 @@
 
 **Inspect third-party source before deciding whether to install it.**
 
-A Claude skill and CI check that inspects a third-party **skill, plugin, MCP server, npm/PyPI package or repo
+## What it does
+
+A Claude skill and command-line scanner that inspects a third-party **skill, plugin, MCP server, npm/PyPI package or repo
 before you install it**. It returns **ALLOW / REVIEW / BLOCK** with file:line evidence and exports findings in the SAAF CSV format.
-It is modelled on [cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill): a deterministic scan first, then an LLM review, then validation of every hit.
+It is modelled on [cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill). The deterministic scanner runs offline on local input. A separately authorized host-model review can follow.
+
+## Input and output
+
+The scanner accepts one local source directory, a GitHub repository reference,
+or a pinned npm or PyPI package reference. A consuming agent's mandate is
+optional. Without it, the scanner still checks source content.
+
+The CLI prints Markdown by default and JSON with `--json`. A successful scan
+with `--out` writes `report.md`, `findings.json` and `findings.csv`. Read the
+verdict as well as the exit code: with the default `--fail-on block`, exit 0
+covers ALLOW and REVIEW. Exit 3 means the inspection was incomplete and an
+older report in that directory cannot be used for this run.
+
+Synthetic local example from the repository root:
+
+```bash
+python3 -I saaf-customs/skills/saaf-customs/scripts/customs.py scan \
+  saaf-customs/tests/fixtures/clean-skill --json --fail-on review
+```
+
+The example returns ALLOW with exit 0 and needs no network or model.
 
 ## Install
 ```bash
@@ -27,7 +50,7 @@ Writes `report.md`, `findings.json` and `findings.csv` (`title,repo,risk_rating,
 
 **CI:** `.github/workflows/ci.yml` runs the offline scanner tests on every PR and main push, with read-only permissions, pinned Actions and no model or target-install step. This checks candidate scanner behavior; it is not an independent installation gate for another repository. A consuming pipeline must use a separately reviewed scanner commit, separate untrusted input from the checker, and enforce its chosen verdict threshold. No ready-made reusable installation workflow is supplied here.
 
-The nine-standard evidence is in [agent.yaml](agent.yaml), [AUDIT-CRITERIA.md](AUDIT-CRITERIA.md), [Security notes](#security-notes) and [requirements.txt](requirements.txt). The scanner and tests use only Python's standard library; remote git acquisition additionally requires Git. The manifest is descriptive and unconfirmed. Accepted ownership/CODEOWNERS and a license are still missing; do not infer MIT or commercial reuse permission.
+The nine-standard evidence is in [agent.yaml](agent.yaml), [AUDIT-CRITERIA.md](AUDIT-CRITERIA.md), [Security notes](#security-notes) and [requirements.txt](requirements.txt). The scanner and tests use only Python's standard library; remote git acquisition additionally requires Git. The manifest is descriptive and unconfirmed. The SAAF maintainer team is the temporary [code owner](.github/CODEOWNERS). Dedicated maintenance ownership and the repository license remain open.
 
 ## What it checks
 - **Prompt injection / tool poisoning:** override phrasing, "don't tell the user", fake `<IMPORTANT>`/`<system>` tags, hidden HTML comments, cross-tool shadowing
